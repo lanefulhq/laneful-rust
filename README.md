@@ -96,6 +96,9 @@ let response = client.send_one_with_mail_settings(
 println!("Status: {} {:?}", response.status, response.message_ids);
 ```
 
+Set `skip_suppressions` to send even to addresses on the workspace's bounce and unsubscribe suppression lists, for senders that keep their own suppression list. Sandbox mode skips validation of the emails and the API key, and returning message IDs needs exactly one recipient per email. A send that fails with HTTP 408 may already have been partly accepted: retry it with the same idempotency key.
+
+
 ### Duplicate send protection
 
 Set an idempotency key (1 to 36 bytes) and reuse it when you retry a send, for example after a timeout. The client does not retry on its own.
@@ -189,6 +192,53 @@ let snds = client.list_snds_reports(Some(&ListSndsReportsParams {
     ..Default::default()
 }))?;
 ```
+
+### Workspaces, lanes, tracks, webhooks, suppressions and API keys
+
+The client covers the whole Organization API. Lanes are sending paths (a dedicated IP or your own SMTP relay), tracks group lanes, and an API key sends through a track. Webhooks are limited to 5 per workspace; creating one returns its signing secret, and updating one replaces it whole, so a batch mode or transformation type you leave out resets to `false` and `laneful`. A new API key's secret is only returned when it is created. For a relay lane, TLS on means TLS from the start of the connection (implicit TLS, usually port 465); leave it off for STARTTLS (usually port 587).
+
+```rust
+use laneful_rs::{ApiKeyRequest, CreateLaneRequest, CreateTrackRequest, RelayLane, TimeSeriesParams, WebhookConfigRequest};
+
+let ws = client.create_workspace("Marketing")?;
+
+let lane_id = client.create_lane(&CreateLaneRequest::Relay {
+    title: "Relay".into(),
+    relay: RelayLane {
+        hostname: "smtp.example.com".into(),
+        username: "user".into(),
+        port: 465,
+        use_tls: true,
+        password: Some("secret".into()),
+    },
+})?;
+let track = client.create_track(&CreateTrackRequest::new("Transactional", vec![lane_id]))?;
+
+let hook = client.create_webhook(ws.workspace_id, &WebhookConfigRequest {
+    webhook_url: "https://example.com/hooks/laneful".into(),
+    event_types: vec!["bounce".into(), "drop".into()],
+    ..Default::default()
+})?;
+println!("{}", hook.signing_secret); // verify payloads with it
+
+let key = client.create_api_key(ws.workspace_id, &ApiKeyRequest {
+    name: Some("Backend".into()),
+    track_id: Some(track.track_id),
+    ..Default::default()
+})?;
+println!("{:?}", key.key); // only returned now
+
+client.delete_bounces(ws.workspace_id, &["user@example.com".to_string()])?;
+
+let stats = client.get_email_stats(Some(&TimeSeriesParams { granularity: Some("day".into()), ..Default::default() }))?;
+let fleet = client.list_domain_fleet_radar(None)?;
+let depth = client.get_queue_depth(None)?;
+```
+
+Every method has an `_async` variant with the `async` feature. `LanefulError::ApiError` now carries the HTTP `status` as well as the `message` (a breaking change from 0.3).
+
+Email stats count events on the UTC day they happened, so a day can show more deliveries than sends. The domain fleet radar ranks every sending domain by deliverability health (worst first), and queue depth (enterprise only) shows mail waiting for delivery per track and mailbox provider. `verify_domain` now returns each required DNS record with its status (`verified`, `missing`, `invalid` or `multiple_records`); it fails with 429 when checks are rate limited and 503 when DNS lookups are unavailable, so retry those later.
+
 
 ## Examples
 

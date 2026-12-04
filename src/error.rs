@@ -9,9 +9,11 @@ pub enum LanefulError {
     #[error("HTTP request failed: {0}")]
     HttpError(#[from] reqwest::Error),
 
-    /// API returned an error response.
-    #[error("API error: {0}")]
-    ApiError(String),
+    /// API returned an error response. `status` is the HTTP status code (e.g. 400, 429, 503);
+    /// a 408 on send means some emails may already have been accepted, so retry with the same
+    /// idempotency key.
+    #[error("API error: {message}")]
+    ApiError { status: u16, message: String },
 
     /// Invalid configuration.
     #[error("Invalid configuration: {0}")]

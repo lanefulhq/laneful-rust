@@ -20,7 +20,7 @@ fn query_limit(limit: Option<u32>) -> QueryItems {
 }
 
 /// An unsubscribe group in a workspace.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UnsubscribeGroup {
     pub unsubscribe_group_id: u64,
     pub name: String,
@@ -78,6 +78,9 @@ pub struct Domain {
     pub require_tls: bool,
     #[serde(default)]
     pub email_track_id: String,
+    /// DNS records the domain needs; `verify_domain` also sets each record's `status`.
+    #[serde(default)]
+    pub dns_records: Vec<crate::org_api::DnsRecord>,
 }
 
 /// Paginated list of sending domains.

@@ -9,6 +9,7 @@ use crate::org::{
     ListUnsubscribeGroupsParams, ListUnsubscribeGroupsResponse, SuccessResponse, UnsubscribeGroup,
     UpdateDomainRequest, parse_domain, parse_list_domains, parse_unsubscribe_group,
 };
+use crate::org_api::*;
 use reqwest::Method;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Serialize;
@@ -27,8 +28,9 @@ const MAX_IDEMPOTENCY_KEY_BYTES: usize = 36;
 /// Client for the Laneful Email API.
 ///
 /// Email sending uses a send host (`https://your-endpoint.send.laneful.net`).
-/// Domain, unsubscribe-group, and analytics endpoints use the organization
-/// API host (`https://api.laneful.net`).
+/// Organization endpoints (workspaces, lanes, tracks, domains, webhooks, API keys,
+/// suppressions, usage, stats and analytics) use the organization API host
+/// (`https://api.laneful.net`).
 #[derive(Debug, Clone)]
 pub struct LanefulClient {
     /// Base URL for API calls.
@@ -71,7 +73,7 @@ fn default_headers(api_key: &str) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-fn encode_path(value: &str) -> String {
+pub(crate) fn encode_path(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.bytes() {
         match byte {
@@ -225,7 +227,10 @@ impl LanefulClient {
             serde_json::from_str(&text).unwrap_or(ApiErrorResponse {
                 error: format!("HTTP error: {status}"),
             });
-        Err(LanefulError::ApiError(error_response.error))
+        Err(LanefulError::ApiError {
+            status: status.as_u16(),
+            message: error_response.error,
+        })
     }
 
     // ==================== Sync API (always available) ====================
@@ -404,7 +409,10 @@ impl LanefulClient {
         parse_domain(value)
     }
 
-    /// Trigger DNS verification for a domain.
+    /// Check the domain's DNS records now and return the domain with the result. Each DNS
+    /// record carries a `status` (verified, missing, invalid or multiple_records). Fails with
+    /// status 400 when the domain is not in the workspace, 429 when checks are rate limited, and
+    /// 503 when DNS lookups are unavailable (retry later).
     ///
     /// Uses the organization API host (`https://api.laneful.net`).
     pub fn verify_domain(&self, workspace_id: u64, domain: &str) -> Result<Domain> {
@@ -486,7 +494,312 @@ impl LanefulClient {
         )
     }
 
+    fn run_sync<T>(&self, call: Call<T>) -> Result<T> {
+        let value: serde_json::Value =
+            self.request_sync(call.method, &call.path, call.body.as_ref(), &call.query)?;
+        (call.parse)(value)
+    }
+
+    /// List the organization's workspaces.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_workspaces(
+        &self,
+        params: Option<&ListWorkspacesParams>,
+    ) -> Result<ListWorkspacesResponse> {
+        self.run_sync(calls::list_workspaces(params))
+    }
+
+    /// Create a workspace.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn create_workspace(&self, name: impl Into<String>) -> Result<Workspace> {
+        self.run_sync(calls::create_workspace(name.into()))
+    }
+
+    /// Rename a workspace.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn update_workspace(
+        &self,
+        workspace_id: u64,
+        name: impl Into<String>,
+    ) -> Result<SuccessResponse> {
+        self.run_sync(calls::update_workspace(workspace_id, name.into()))
+    }
+
+    /// Delete a workspace.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn delete_workspace(&self, workspace_id: u64) -> Result<SuccessResponse> {
+        self.run_sync(calls::delete_workspace(workspace_id))
+    }
+
+    /// List the organization's lanes.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_lanes(&self, params: Option<&ListLanesParams>) -> Result<ListLanesResponse> {
+        self.run_sync(calls::list_lanes(params))
+    }
+
+    /// Create an IP or relay lane and return its ID.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn create_lane(&self, request: &CreateLaneRequest) -> Result<String> {
+        self.run_sync(calls::create_lane(request))
+    }
+
+    /// Get a lane.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_lane(&self, lane_id: &str) -> Result<Lane> {
+        self.run_sync(calls::get_lane(lane_id))
+    }
+
+    /// Delete a lane. Fails with a 400 while a track uses it.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn delete_lane(&self, lane_id: &str) -> Result<SuccessResponse> {
+        self.run_sync(calls::delete_lane(lane_id))
+    }
+
+    /// List the organization's tracks.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_tracks(&self, params: Option<&PageParams>) -> Result<ListTracksResponse> {
+        self.run_sync(calls::list_tracks(params))
+    }
+
+    /// Create a track.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn create_track(&self, request: &CreateTrackRequest) -> Result<Track> {
+        self.run_sync(calls::create_track(request))
+    }
+
+    /// Get a track.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_track(&self, track_id: &str) -> Result<Track> {
+        self.run_sync(calls::get_track(track_id))
+    }
+
+    /// Update a track's title, tags or lanes.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn update_track(&self, track_id: &str, request: &UpdateTrackRequest) -> Result<Track> {
+        self.run_sync(calls::update_track(track_id, request))
+    }
+
+    /// Delete a track. Fails with a 400 while an API key or domain uses it.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn delete_track(&self, track_id: &str) -> Result<SuccessResponse> {
+        self.run_sync(calls::delete_track(track_id))
+    }
+
+    /// List the lanes of a track.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_track_lanes(
+        &self,
+        track_id: &str,
+        params: Option<&PageParams>,
+    ) -> Result<ListLanesResponse> {
+        self.run_sync(calls::list_track_lanes(track_id, params))
+    }
+
+    /// Get how many emails the organization sent, per day or month.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_email_usage(&self, params: Option<&TimeSeriesParams>) -> Result<EmailUsage> {
+        self.run_sync(calls::get_email_usage(params))
+    }
+
+    /// Get email event counts (deliveries, bounces, opens, ...), per day or month.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_email_stats(&self, params: Option<&TimeSeriesParams>) -> Result<EmailStats> {
+        self.run_sync(calls::get_email_stats(params))
+    }
+
+    /// List a workspace's webhooks.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_webhooks(&self, workspace_id: u64) -> Result<Vec<WebhookConfig>> {
+        self.run_sync(calls::list_webhooks(workspace_id))
+    }
+
+    /// Create a webhook (at most 5 per workspace). The response carries its signing secret.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn create_webhook(
+        &self,
+        workspace_id: u64,
+        request: &WebhookConfigRequest,
+    ) -> Result<CreateWebhookResponse> {
+        self.run_sync(calls::create_webhook(workspace_id, request))
+    }
+
+    /// Get a webhook.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_webhook(&self, workspace_id: u64, webhook_id: u64) -> Result<WebhookConfig> {
+        self.run_sync(calls::get_webhook(workspace_id, webhook_id))
+    }
+
+    /// Replace a webhook's settings. A `None` batch_mode or transformation_type resets it to its default.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn update_webhook(
+        &self,
+        workspace_id: u64,
+        webhook_id: u64,
+        request: &WebhookConfigRequest,
+    ) -> Result<WebhookConfig> {
+        self.run_sync(calls::update_webhook(workspace_id, webhook_id, request))
+    }
+
+    /// Delete a webhook.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn delete_webhook(&self, workspace_id: u64, webhook_id: u64) -> Result<SuccessResponse> {
+        self.run_sync(calls::delete_webhook(workspace_id, webhook_id))
+    }
+
+    /// Get the secret used to sign a webhook's payloads, for `verify_webhook_signature`.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_webhook_secret(&self, workspace_id: u64, webhook_id: u64) -> Result<String> {
+        self.run_sync(calls::get_webhook_secret(workspace_id, webhook_id))
+    }
+
+    /// List a workspace's bounces and spam complaints.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_bounces(
+        &self,
+        workspace_id: u64,
+        params: Option<&ListBouncesParams>,
+    ) -> Result<ListBouncesResponse> {
+        self.run_sync(calls::list_bounces(workspace_id, params))
+    }
+
+    /// Remove addresses from a workspace's bounce list so they can be sent to again.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn delete_bounces(&self, workspace_id: u64, emails: &[String]) -> Result<SuccessResponse> {
+        self.run_sync(calls::delete_bounces(workspace_id, emails))
+    }
+
+    /// List a workspace's unsubscribed addresses.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_unsubscribes(
+        &self,
+        workspace_id: u64,
+        params: Option<&ListUnsubscribesParams>,
+    ) -> Result<ListUnsubscribesResponse> {
+        self.run_sync(calls::list_unsubscribes(workspace_id, params))
+    }
+
+    /// Resubscribe addresses in a workspace.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn delete_unsubscribes(
+        &self,
+        workspace_id: u64,
+        emails: &[String],
+    ) -> Result<SuccessResponse> {
+        self.run_sync(calls::delete_unsubscribes(workspace_id, emails))
+    }
+
+    /// List a workspace's API keys. Their secrets are not returned.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_api_keys(&self, workspace_id: u64) -> Result<Vec<ApiKey>> {
+        self.run_sync(calls::list_api_keys(workspace_id))
+    }
+
+    /// Create an API key. The returned key's `key` is the secret, which is only returned here.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn create_api_key(&self, workspace_id: u64, request: &ApiKeyRequest) -> Result<ApiKey> {
+        self.run_sync(calls::create_api_key(workspace_id, request))
+    }
+
+    /// Get an API key.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_api_key(&self, workspace_id: u64, api_key_id: &str) -> Result<ApiKey> {
+        self.run_sync(calls::get_api_key(workspace_id, api_key_id))
+    }
+
+    /// Update an API key's name, track or allowed IPs.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn update_api_key(
+        &self,
+        workspace_id: u64,
+        api_key_id: &str,
+        request: &ApiKeyRequest,
+    ) -> Result<ApiKey> {
+        self.run_sync(calls::update_api_key(workspace_id, api_key_id, request))
+    }
+
+    /// Delete an API key.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn delete_api_key(&self, workspace_id: u64, api_key_id: &str) -> Result<SuccessResponse> {
+        self.run_sync(calls::delete_api_key(workspace_id, api_key_id))
+    }
+
+    /// List the deliverability health of every sending domain, worst first.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_domain_fleet_radar(
+        &self,
+        params: Option<&ListDomainFleetRadarParams>,
+    ) -> Result<ListDomainFleetRadarResponse> {
+        self.run_sync(calls::list_domain_fleet_radar(params))
+    }
+
+    /// Get the mail queued for delivery per track and mailbox provider (enterprise only).
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn get_queue_depth(&self, track_id: Option<&str>) -> Result<QueueDepth> {
+        self.run_sync(calls::get_queue_depth(track_id))
+    }
+
+    /// List daily Google Postmaster Tools stats per domain.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_google_postmaster_domain_stats(
+        &self,
+        params: Option<&GooglePostmasterParams>,
+    ) -> Result<ListGooglePostmasterDomainStatsResponse> {
+        self.run_sync(calls::list_google_postmaster_domain_stats(params))
+    }
+
+    /// List Google's verdicts on the Gmail bulk-sender requirements per domain.
+    ///
+    /// Uses the organization API host (`https://api.laneful.net`).
+    pub fn list_google_postmaster_compliance_reports(
+        &self,
+        params: Option<&GooglePostmasterParams>,
+    ) -> Result<ListGooglePostmasterComplianceReportsResponse> {
+        self.run_sync(calls::list_google_postmaster_compliance_reports(params))
+    }
+
     // ==================== Async API (feature-gated) ====================
+
+    #[cfg(feature = "async")]
+    async fn run_async<T>(&self, call: Call<T>) -> Result<T> {
+        let value: serde_json::Value = self
+            .request_async(call.method, &call.path, call.body.as_ref(), &call.query)
+            .await?;
+        (call.parse)(value)
+    }
 
     #[cfg(feature = "async")]
     async fn request_async<T: DeserializeOwned>(
@@ -787,6 +1100,319 @@ impl LanefulClient {
             &query,
         )
         .await
+    }
+
+    /// List the organization's workspaces. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_workspaces_async(
+        &self,
+        params: Option<&ListWorkspacesParams>,
+    ) -> Result<ListWorkspacesResponse> {
+        self.run_async(calls::list_workspaces(params)).await
+    }
+
+    /// Create a workspace. (async)
+    #[cfg(feature = "async")]
+    pub async fn create_workspace_async(&self, name: impl Into<String>) -> Result<Workspace> {
+        self.run_async(calls::create_workspace(name.into())).await
+    }
+
+    /// Rename a workspace. (async)
+    #[cfg(feature = "async")]
+    pub async fn update_workspace_async(
+        &self,
+        workspace_id: u64,
+        name: impl Into<String>,
+    ) -> Result<SuccessResponse> {
+        self.run_async(calls::update_workspace(workspace_id, name.into()))
+            .await
+    }
+
+    /// Delete a workspace. (async)
+    #[cfg(feature = "async")]
+    pub async fn delete_workspace_async(&self, workspace_id: u64) -> Result<SuccessResponse> {
+        self.run_async(calls::delete_workspace(workspace_id)).await
+    }
+
+    /// List the organization's lanes. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_lanes_async(
+        &self,
+        params: Option<&ListLanesParams>,
+    ) -> Result<ListLanesResponse> {
+        self.run_async(calls::list_lanes(params)).await
+    }
+
+    /// Create an IP or relay lane and return its ID. (async)
+    #[cfg(feature = "async")]
+    pub async fn create_lane_async(&self, request: &CreateLaneRequest) -> Result<String> {
+        self.run_async(calls::create_lane(request)).await
+    }
+
+    /// Get a lane. (async)
+    #[cfg(feature = "async")]
+    pub async fn get_lane_async(&self, lane_id: &str) -> Result<Lane> {
+        self.run_async(calls::get_lane(lane_id)).await
+    }
+
+    /// Delete a lane. Fails with a 400 while a track uses it. (async)
+    #[cfg(feature = "async")]
+    pub async fn delete_lane_async(&self, lane_id: &str) -> Result<SuccessResponse> {
+        self.run_async(calls::delete_lane(lane_id)).await
+    }
+
+    /// List the organization's tracks. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_tracks_async(
+        &self,
+        params: Option<&PageParams>,
+    ) -> Result<ListTracksResponse> {
+        self.run_async(calls::list_tracks(params)).await
+    }
+
+    /// Create a track. (async)
+    #[cfg(feature = "async")]
+    pub async fn create_track_async(&self, request: &CreateTrackRequest) -> Result<Track> {
+        self.run_async(calls::create_track(request)).await
+    }
+
+    /// Get a track. (async)
+    #[cfg(feature = "async")]
+    pub async fn get_track_async(&self, track_id: &str) -> Result<Track> {
+        self.run_async(calls::get_track(track_id)).await
+    }
+
+    /// Update a track's title, tags or lanes. (async)
+    #[cfg(feature = "async")]
+    pub async fn update_track_async(
+        &self,
+        track_id: &str,
+        request: &UpdateTrackRequest,
+    ) -> Result<Track> {
+        self.run_async(calls::update_track(track_id, request)).await
+    }
+
+    /// Delete a track. Fails with a 400 while an API key or domain uses it. (async)
+    #[cfg(feature = "async")]
+    pub async fn delete_track_async(&self, track_id: &str) -> Result<SuccessResponse> {
+        self.run_async(calls::delete_track(track_id)).await
+    }
+
+    /// List the lanes of a track. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_track_lanes_async(
+        &self,
+        track_id: &str,
+        params: Option<&PageParams>,
+    ) -> Result<ListLanesResponse> {
+        self.run_async(calls::list_track_lanes(track_id, params))
+            .await
+    }
+
+    /// Get how many emails the organization sent, per day or month. (async)
+    #[cfg(feature = "async")]
+    pub async fn get_email_usage_async(
+        &self,
+        params: Option<&TimeSeriesParams>,
+    ) -> Result<EmailUsage> {
+        self.run_async(calls::get_email_usage(params)).await
+    }
+
+    /// Get email event counts (deliveries, bounces, opens, ...), per day or month. (async)
+    #[cfg(feature = "async")]
+    pub async fn get_email_stats_async(
+        &self,
+        params: Option<&TimeSeriesParams>,
+    ) -> Result<EmailStats> {
+        self.run_async(calls::get_email_stats(params)).await
+    }
+
+    /// List a workspace's webhooks. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_webhooks_async(&self, workspace_id: u64) -> Result<Vec<WebhookConfig>> {
+        self.run_async(calls::list_webhooks(workspace_id)).await
+    }
+
+    /// Create a webhook (at most 5 per workspace). The response carries its signing secret. (async)
+    #[cfg(feature = "async")]
+    pub async fn create_webhook_async(
+        &self,
+        workspace_id: u64,
+        request: &WebhookConfigRequest,
+    ) -> Result<CreateWebhookResponse> {
+        self.run_async(calls::create_webhook(workspace_id, request))
+            .await
+    }
+
+    /// Get a webhook. (async)
+    #[cfg(feature = "async")]
+    pub async fn get_webhook_async(
+        &self,
+        workspace_id: u64,
+        webhook_id: u64,
+    ) -> Result<WebhookConfig> {
+        self.run_async(calls::get_webhook(workspace_id, webhook_id))
+            .await
+    }
+
+    /// Replace a webhook's settings. A `None` batch_mode or transformation_type resets it to its default. (async)
+    #[cfg(feature = "async")]
+    pub async fn update_webhook_async(
+        &self,
+        workspace_id: u64,
+        webhook_id: u64,
+        request: &WebhookConfigRequest,
+    ) -> Result<WebhookConfig> {
+        self.run_async(calls::update_webhook(workspace_id, webhook_id, request))
+            .await
+    }
+
+    /// Delete a webhook. (async)
+    #[cfg(feature = "async")]
+    pub async fn delete_webhook_async(
+        &self,
+        workspace_id: u64,
+        webhook_id: u64,
+    ) -> Result<SuccessResponse> {
+        self.run_async(calls::delete_webhook(workspace_id, webhook_id))
+            .await
+    }
+
+    /// Get the secret used to sign a webhook's payloads, for `verify_webhook_signature`. (async)
+    #[cfg(feature = "async")]
+    pub async fn get_webhook_secret_async(
+        &self,
+        workspace_id: u64,
+        webhook_id: u64,
+    ) -> Result<String> {
+        self.run_async(calls::get_webhook_secret(workspace_id, webhook_id))
+            .await
+    }
+
+    /// List a workspace's bounces and spam complaints. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_bounces_async(
+        &self,
+        workspace_id: u64,
+        params: Option<&ListBouncesParams>,
+    ) -> Result<ListBouncesResponse> {
+        self.run_async(calls::list_bounces(workspace_id, params))
+            .await
+    }
+
+    /// Remove addresses from a workspace's bounce list so they can be sent to again. (async)
+    #[cfg(feature = "async")]
+    pub async fn delete_bounces_async(
+        &self,
+        workspace_id: u64,
+        emails: &[String],
+    ) -> Result<SuccessResponse> {
+        self.run_async(calls::delete_bounces(workspace_id, emails))
+            .await
+    }
+
+    /// List a workspace's unsubscribed addresses. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_unsubscribes_async(
+        &self,
+        workspace_id: u64,
+        params: Option<&ListUnsubscribesParams>,
+    ) -> Result<ListUnsubscribesResponse> {
+        self.run_async(calls::list_unsubscribes(workspace_id, params))
+            .await
+    }
+
+    /// Resubscribe addresses in a workspace. (async)
+    #[cfg(feature = "async")]
+    pub async fn delete_unsubscribes_async(
+        &self,
+        workspace_id: u64,
+        emails: &[String],
+    ) -> Result<SuccessResponse> {
+        self.run_async(calls::delete_unsubscribes(workspace_id, emails))
+            .await
+    }
+
+    /// List a workspace's API keys. Their secrets are not returned. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_api_keys_async(&self, workspace_id: u64) -> Result<Vec<ApiKey>> {
+        self.run_async(calls::list_api_keys(workspace_id)).await
+    }
+
+    /// Create an API key. The returned key's `key` is the secret, which is only returned here. (async)
+    #[cfg(feature = "async")]
+    pub async fn create_api_key_async(
+        &self,
+        workspace_id: u64,
+        request: &ApiKeyRequest,
+    ) -> Result<ApiKey> {
+        self.run_async(calls::create_api_key(workspace_id, request))
+            .await
+    }
+
+    /// Get an API key. (async)
+    #[cfg(feature = "async")]
+    pub async fn get_api_key_async(&self, workspace_id: u64, api_key_id: &str) -> Result<ApiKey> {
+        self.run_async(calls::get_api_key(workspace_id, api_key_id))
+            .await
+    }
+
+    /// Update an API key's name, track or allowed IPs. (async)
+    #[cfg(feature = "async")]
+    pub async fn update_api_key_async(
+        &self,
+        workspace_id: u64,
+        api_key_id: &str,
+        request: &ApiKeyRequest,
+    ) -> Result<ApiKey> {
+        self.run_async(calls::update_api_key(workspace_id, api_key_id, request))
+            .await
+    }
+
+    /// Delete an API key. (async)
+    #[cfg(feature = "async")]
+    pub async fn delete_api_key_async(
+        &self,
+        workspace_id: u64,
+        api_key_id: &str,
+    ) -> Result<SuccessResponse> {
+        self.run_async(calls::delete_api_key(workspace_id, api_key_id))
+            .await
+    }
+
+    /// List the deliverability health of every sending domain, worst first. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_domain_fleet_radar_async(
+        &self,
+        params: Option<&ListDomainFleetRadarParams>,
+    ) -> Result<ListDomainFleetRadarResponse> {
+        self.run_async(calls::list_domain_fleet_radar(params)).await
+    }
+
+    /// Get the mail queued for delivery per track and mailbox provider (enterprise only). (async)
+    #[cfg(feature = "async")]
+    pub async fn get_queue_depth_async(&self, track_id: Option<&str>) -> Result<QueueDepth> {
+        self.run_async(calls::get_queue_depth(track_id)).await
+    }
+
+    /// List daily Google Postmaster Tools stats per domain. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_google_postmaster_domain_stats_async(
+        &self,
+        params: Option<&GooglePostmasterParams>,
+    ) -> Result<ListGooglePostmasterDomainStatsResponse> {
+        self.run_async(calls::list_google_postmaster_domain_stats(params))
+            .await
+    }
+
+    /// List Google's verdicts on the Gmail bulk-sender requirements per domain. (async)
+    #[cfg(feature = "async")]
+    pub async fn list_google_postmaster_compliance_reports_async(
+        &self,
+        params: Option<&GooglePostmasterParams>,
+    ) -> Result<ListGooglePostmasterComplianceReportsResponse> {
+        self.run_async(calls::list_google_postmaster_compliance_reports(params))
+            .await
     }
 }
 
