@@ -1,5 +1,5 @@
 use laneful_rs::{
-    CreateDomainRequest, LanefulClient, LanefulError, ListDomainsParams, Result,
+    CreateDomainRequest, LanefulError, LanefulOrgClient, ListDomainsParams, Result,
     UpdateDomainRequest,
 };
 
@@ -10,15 +10,14 @@ fn env_var(name: &str) -> Result<String> {
 
 fn main() -> Result<()> {
     let endpoint = std::env::var("LANEFUL_ORG_BASE_URL")
-        .or_else(|_| std::env::var("LANEFUL_ENDPOINT"))
-        .unwrap_or_else(|_| "https://api.laneful.net".into());
-    let api_key = env_var("LANEFUL_API_KEY")?;
+        .unwrap_or_else(|_| laneful_rs::DEFAULT_ORG_BASE_URL.into());
+    let api_key = env_var("LANEFUL_ORG_API_KEY")?;
     let workspace_id = env_var("LANEFUL_WORKSPACE_ID")?
         .parse::<u64>()
         .map_err(|_| LanefulError::ConfigError("LANEFUL_WORKSPACE_ID must be a number".into()))?;
 
-    let client = LanefulClient::new(endpoint, api_key)?;
-    let listing = client.list_domains(
+    let org = LanefulOrgClient::with_base_url(endpoint, api_key)?;
+    let listing = org.list_domains(
         workspace_id,
         Some(&ListDomainsParams {
             limit: Some(50),
@@ -27,7 +26,7 @@ fn main() -> Result<()> {
     )?;
     println!("Domains: {}", listing.domains.len());
 
-    let domain = client.create_domain(
+    let domain = org.create_domain(
         workspace_id,
         &CreateDomainRequest {
             domain: "mydomain.com".into(),
@@ -39,10 +38,10 @@ fn main() -> Result<()> {
     )?;
     println!("Created {}, verified={}", domain.domain, domain.verified);
 
-    let verified = client.verify_domain(workspace_id, "mydomain.com")?;
+    let verified = org.verify_domain(workspace_id, "mydomain.com")?;
     println!("Verification: dmarc={}", verified.dmarc_verified);
 
-    let updated = client.update_domain(
+    let updated = org.update_domain(
         workspace_id,
         "mydomain.com",
         &UpdateDomainRequest::set("e59f0a35-05bc-4516-b585-c06f69c3e67e"),
