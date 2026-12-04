@@ -1,8 +1,8 @@
 use laneful_rs::*;
 use mockito::{Matcher, Server, ServerGuard};
 
-fn client(server: &ServerGuard) -> LanefulClient {
-    LanefulClient::with_base_url(server.url(), "token").unwrap()
+fn client(server: &ServerGuard) -> LanefulOrgClient {
+    LanefulOrgClient::with_base_url(server.url(), "token").unwrap()
 }
 
 fn json(value: serde_json::Value) -> String {
@@ -333,7 +333,7 @@ async fn async_methods_share_the_call() {
         .with_body(r#"{"api_keys":[{"api_key_id":"k1"}]}"#)
         .create_async()
         .await;
-    let client = LanefulClient::with_base_url(server.url(), "token").unwrap();
+    let client = LanefulOrgClient::with_base_url(server.url(), "token").unwrap();
     let keys = client.list_api_keys_async(1).await.unwrap();
     assert_eq!(keys[0].api_key_id, "k1");
     assert!(keys[0].key.is_none());

@@ -26,15 +26,18 @@
 //! client.send_one(email).unwrap();
 //! ```
 //!
-//! ## Using a Custom Base URL
+//! ## Organization API
+//!
+//! Workspaces, lanes, tracks, domains, webhooks, API keys and analytics are on
+//! [`LanefulOrgClient`], which calls `https://api.laneful.net` with an `api_only`
+//! or `full_access` API key. [`LanefulClient`] sends email with a `send_only` or
+//! `full_access` key on your sending host.
 //!
 //! ```no_run
-//! use laneful_rs::LanefulClient;
+//! use laneful_rs::LanefulOrgClient;
 //!
-//! let client = LanefulClient::with_base_url(
-//!     "https://custom.api.example.com",
-//!     "my-api-key"
-//! ).unwrap();
+//! let org = LanefulOrgClient::new("my-org-api-key").unwrap();
+//! let workspaces = org.list_workspaces(None).unwrap();
 //! ```
 //!
 //! ## Async Usage
@@ -57,6 +60,7 @@ mod error;
 mod models;
 mod org;
 mod org_api;
+mod org_client;
 mod webhook;
 
 pub use builder::EmailBuilder;
@@ -88,6 +92,7 @@ pub use org_api::{
     TimeSeriesParams, Track, TrackQueueDepth, Unsubscribe, UpdateTrackRequest, WebhookConfig,
     WebhookConfigRequest, Workspace,
 };
+pub use org_client::{DEFAULT_ORG_BASE_URL, LanefulOrgClient};
 pub use webhook::{
     DROP_REASON_INVALID_X_LANEFUL_API_HEADER, DROP_REASON_SMTP_LOOP, DROP_REASON_SUPPRESSED,
     DROP_REASON_UNKNOWN, WEBHOOK_EVENT_BOUNCE, WEBHOOK_EVENT_CLICK, WEBHOOK_EVENT_DELIVERY,
