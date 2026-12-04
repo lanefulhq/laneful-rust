@@ -1,7 +1,7 @@
 //! Laneful API client.
 
 use crate::error::{LanefulError, Result};
-use crate::models::{ApiErrorResponse, Email, MailSettings, SendEmailRequest, SendEmailResponse};
+use crate::models::{Email, MailSettings, SendEmailRequest, SendEmailResponse};
 use crate::org_api::Call;
 use reqwest::Method;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
@@ -17,6 +17,22 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum length of an idempotency key, in bytes, accepted by the send API.
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 36;
+
+/// Reads the message of an error body. Most errors are `{"error": "..."}`; request-validation
+/// errors and unknown routes on the organization API are `{"message": "..."}`; a failed lane
+/// creation has both, an error code and a message.
+fn api_error_message(body: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    match (text("error"), text("message")) {
+        (Some(error), Some(message)) if error != message => Some(format!("{error}: {message}")),
+        (Some(error), _) => Some(error.to_string()),
+        (None, message) => message.map(str::to_string),
+    }
+}
 
 /// HTTP handling shared by [`LanefulClient`] and [`crate::LanefulOrgClient`].
 #[derive(Debug, Clone)]
@@ -168,13 +184,13 @@ impl HttpCore {
             return serde_json::from_str(&text).map_err(Into::into);
         }
 
-        let error_response: ApiErrorResponse =
-            serde_json::from_str(&text).unwrap_or(ApiErrorResponse {
-                error: format!("HTTP error: {status}"),
-            });
+        let body = serde_json::from_str::<serde_json::Value>(&text).ok();
         Err(LanefulError::ApiError {
             status: status.as_u16(),
-            message: error_response.error,
+            message: body
+                .as_ref()
+                .and_then(api_error_message)
+                .unwrap_or_else(|| format!("HTTP error: {status}")),
         })
     }
 

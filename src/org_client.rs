@@ -21,7 +21,7 @@ pub const DEFAULT_ORG_BASE_URL: &str = "https://api.laneful.net";
 /// unsubscribe groups, webhooks, bounces and unsubscribes, API keys, usage and
 /// deliverability analytics.
 ///
-/// It needs an `api_only` or `full_access` API key. A key scoped to one workspace can
+/// It needs an `api_only`, `read_only` or `full_access` API key. A key scoped to one workspace can
 /// only call that workspace's endpoints.
 ///
 /// # Example
@@ -1016,6 +1016,7 @@ impl LanefulOrgClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::LanefulError;
     use mockito::Matcher;
 
     #[test]
@@ -1031,6 +1032,47 @@ mod tests {
         let result = client.list_unsubscribe_groups(42, None).unwrap();
         mock.assert();
         assert_eq!(result.unsubscribe_groups[0].name, "Newsletters");
+    }
+
+    #[test]
+    fn api_errors_read_error_and_message() {
+        let cases = [
+            (
+                400,
+                r#"{"message":"request body has an error"}"#,
+                "request body has an error",
+            ),
+            (
+                400,
+                r#"{"error":"relay_auth_failed","message":"SMTP authentication failed"}"#,
+                "relay_auth_failed: SMTP authentication failed",
+            ),
+            (
+                404,
+                r#"{"code":404,"error":"Workspace not found"}"#,
+                "Workspace not found",
+            ),
+            (502, "Bad Gateway", "HTTP error: 502 Bad Gateway"),
+        ];
+        for (status, body, expected) in cases {
+            let mut server = mockito::Server::new();
+            let _mock = server
+                .mock("DELETE", "/v1/workspaces/9")
+                .with_status(status)
+                .with_body(body)
+                .create();
+            let client = LanefulOrgClient::with_base_url(server.url(), "test-token").unwrap();
+            match client.delete_workspace(9) {
+                Err(LanefulError::ApiError {
+                    status: got,
+                    message,
+                }) => {
+                    assert_eq!(got, status as u16);
+                    assert_eq!(message, expected);
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
     }
 
     #[test]

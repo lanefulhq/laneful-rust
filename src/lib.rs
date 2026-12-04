@@ -29,8 +29,8 @@
 //! ## Organization API
 //!
 //! Workspaces, lanes, tracks, domains, webhooks, API keys and analytics are on
-//! [`LanefulOrgClient`], which calls `https://api.laneful.net` with an `api_only`
-//! or `full_access` API key. [`LanefulClient`] sends email with a `send_only` or
+//! [`LanefulOrgClient`], which calls `https://api.laneful.net` with an `api_only`,
+//! `read_only` or `full_access` API key. [`LanefulClient`] sends email with a `send_only` or
 //! `full_access` key on your sending host.
 //!
 //! ```no_run
