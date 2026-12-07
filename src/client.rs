@@ -1,14 +1,8 @@
 //! Laneful API client.
 
 use crate::error::{LanefulError, Result};
-use crate::models::{ApiErrorResponse, Email, MailSettings, SendEmailRequest, SendEmailResponse};
-use crate::org::{
-    CreateDomainRequest, Domain, ListDomainSpamRatioRadarParams, ListDomainSpamRatioRadarResponse,
-    ListDomainsParams, ListDomainsResponse, ListGooglePostmasterSpamReportsParams,
-    ListGooglePostmasterSpamReportsResponse, ListSndsReportsParams, ListSndsReportsResponse,
-    ListUnsubscribeGroupsParams, ListUnsubscribeGroupsResponse, SuccessResponse, UnsubscribeGroup,
-    UpdateDomainRequest, parse_domain, parse_list_domains, parse_unsubscribe_group,
-};
+use crate::models::{Email, MailSettings, SendEmailRequest, SendEmailResponse};
+use crate::org_api::Call;
 use reqwest::Method;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Serialize;
@@ -24,13 +18,25 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum length of an idempotency key, in bytes, accepted by the send API.
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 36;
 
-/// Client for the Laneful Email API.
-///
-/// Email sending uses a send host (`https://your-endpoint.send.laneful.net`).
-/// Domain, unsubscribe-group, and analytics endpoints use the organization
-/// API host (`https://api.laneful.net`).
+/// Reads the message of an error body. Most errors are `{"error": "..."}`; request-validation
+/// errors and unknown routes on the organization API are `{"message": "..."}`; a failed lane
+/// creation has both, an error code and a message.
+fn api_error_message(body: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    match (text("error"), text("message")) {
+        (Some(error), Some(message)) if error != message => Some(format!("{error}: {message}")),
+        (Some(error), _) => Some(error.to_string()),
+        (None, message) => message.map(str::to_string),
+    }
+}
+
+/// HTTP handling shared by [`LanefulClient`] and [`crate::LanefulOrgClient`].
 #[derive(Debug, Clone)]
-pub struct LanefulClient {
+pub(crate) struct HttpCore {
     /// Base URL for API calls.
     base_url: String,
     /// API key for authentication.
@@ -43,6 +49,16 @@ pub struct LanefulClient {
     /// Async HTTP client (available when async feature is enabled).
     #[cfg(feature = "async")]
     async_client: reqwest::Client,
+}
+
+/// Client for sending email through the Laneful send API.
+///
+/// Create it with your account's sending host (`https://your-endpoint.send.laneful.net`)
+/// and a `send_only` or `full_access` API key. Workspaces, domains, lanes and the other
+/// organization resources are on [`crate::LanefulOrgClient`].
+#[derive(Debug, Clone)]
+pub struct LanefulClient {
+    core: HttpCore,
 }
 
 /// Checks the idempotency key against the send API's 1 to 36 byte limit.
@@ -71,7 +87,7 @@ fn default_headers(api_key: &str) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-fn encode_path(value: &str) -> String {
+pub(crate) fn encode_path(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.bytes() {
         match byte {
@@ -83,61 +99,8 @@ fn encode_path(value: &str) -> String {
     }
     encoded
 }
-
-impl LanefulClient {
-    /// Create a new Laneful client using a fully qualified base URL.
-    ///
-    /// The endpoint should be a full base URL like `https://custom-endpoint.send.laneful.net`.
-    ///
-    /// # Arguments
-    ///
-    /// * `endpoint` - Full base URL for your organization
-    /// * `api_key` - Your API key from account settings
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use laneful_rs::LanefulClient;
-    ///
-    /// let client = LanefulClient::new("https://custom-endpoint.send.laneful.net", "my-api-key").unwrap();
-    /// ```
-    pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Result<Self> {
-        let endpoint = endpoint.into();
-
-        if endpoint.is_empty() {
-            return Err(LanefulError::ConfigError("endpoint cannot be empty".into()));
-        }
-
-        if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-            return Err(LanefulError::ConfigError(
-                "endpoint must be a fully qualified URL (e.g., https://custom-endpoint.send.laneful.net)"
-                    .into(),
-            ));
-        }
-
-        Self::with_base_url(endpoint, api_key)
-    }
-
-    /// Create a new Laneful client with a custom base URL.
-    ///
-    /// Use this when you need to connect to a custom API endpoint.
-    ///
-    /// # Arguments
-    ///
-    /// * `base_url` - The full base URL (e.g., "https://api.laneful.net")
-    /// * `api_key` - Your API key from account settings
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use laneful_rs::LanefulClient;
-    ///
-    /// let client = LanefulClient::with_base_url(
-    ///     "https://api.laneful.net",
-    ///     "my-api-key"
-    /// ).unwrap();
-    /// ```
-    pub fn with_base_url(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self> {
+impl HttpCore {
+    pub(crate) fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let api_key = api_key.into();
 
@@ -183,7 +146,7 @@ impl LanefulClient {
         format!("{}/v1/{}", self.base_url, path.trim_start_matches('/'))
     }
 
-    fn request_sync<T: DeserializeOwned>(
+    pub(crate) fn request_sync<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -221,14 +184,134 @@ impl LanefulClient {
             return serde_json::from_str(&text).map_err(Into::into);
         }
 
-        let error_response: ApiErrorResponse =
-            serde_json::from_str(&text).unwrap_or(ApiErrorResponse {
-                error: format!("HTTP error: {status}"),
-            });
-        Err(LanefulError::ApiError(error_response.error))
+        let body = serde_json::from_str::<serde_json::Value>(&text).ok();
+        Err(LanefulError::ApiError {
+            status: status.as_u16(),
+            message: body
+                .as_ref()
+                .and_then(api_error_message)
+                .unwrap_or_else(|| format!("HTTP error: {status}")),
+        })
     }
 
-    // ==================== Sync API (always available) ====================
+    pub(crate) fn run_sync<T>(&self, call: Call<T>) -> Result<T> {
+        let value: serde_json::Value =
+            self.request_sync(call.method, &call.path, call.body.as_ref(), &call.query)?;
+        (call.parse)(value)
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) async fn run_async<T>(&self, call: Call<T>) -> Result<T> {
+        let value: serde_json::Value = self
+            .request_async(call.method, &call.path, call.body.as_ref(), &call.query)
+            .await?;
+        (call.parse)(value)
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) async fn request_async<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        query: &[(String, String)],
+    ) -> Result<T> {
+        let mut request = self
+            .async_client
+            .request(method, self.v1_url(path))
+            .header("Authorization", format!("Bearer {}", self.api_key));
+
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        Self::parse_response(status, text)
+    }
+}
+
+impl LanefulClient {
+    /// Create a new Laneful client using a fully qualified base URL.
+    ///
+    /// The endpoint should be a full base URL like `https://custom-endpoint.send.laneful.net`.
+    ///
+    /// # Arguments
+    ///
+    /// * `endpoint` - Full base URL for your organization
+    /// * `api_key` - Your API key from account settings
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use laneful_rs::LanefulClient;
+    ///
+    /// let client = LanefulClient::new("https://custom-endpoint.send.laneful.net", "my-api-key").unwrap();
+    /// ```
+    pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Result<Self> {
+        let endpoint = endpoint.into();
+
+        if endpoint.is_empty() {
+            return Err(LanefulError::ConfigError("endpoint cannot be empty".into()));
+        }
+
+        if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+            return Err(LanefulError::ConfigError(
+                "endpoint must be a fully qualified URL (e.g., https://custom-endpoint.send.laneful.net)"
+                    .into(),
+            ));
+        }
+
+        Self::with_base_url(endpoint, api_key)
+    }
+
+    /// Create a new sending client with a custom base URL, without checking its scheme.
+    ///
+    /// # Arguments
+    ///
+    /// * `base_url` - The full base URL (e.g., "https://custom-endpoint.send.laneful.net")
+    /// * `api_key` - Your API key from account settings
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use laneful_rs::LanefulClient;
+    ///
+    /// let client = LanefulClient::with_base_url(
+    ///     "https://custom-endpoint.send.laneful.net",
+    ///     "my-api-key"
+    /// ).unwrap();
+    /// ```
+    pub fn with_base_url(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            core: HttpCore::new(base_url, api_key)?,
+        })
+    }
+
+    fn request_sync<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        query: &[(String, String)],
+    ) -> Result<T> {
+        self.core.request_sync(method, path, body, query)
+    }
+
+    #[cfg(feature = "async")]
+    async fn request_async<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        query: &[(String, String)],
+    ) -> Result<T> {
+        self.core.request_async(method, path, body, query).await
+    }
 
     /// Send multiple emails synchronously.
     ///
@@ -280,238 +363,6 @@ impl LanefulClient {
         mail_settings: Option<MailSettings>,
     ) -> Result<SendEmailResponse> {
         self.send_with_mail_settings(vec![email], mail_settings)
-    }
-
-    /// List unsubscribe groups for a workspace.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn list_unsubscribe_groups(
-        &self,
-        workspace_id: u64,
-        params: Option<&ListUnsubscribeGroupsParams>,
-    ) -> Result<ListUnsubscribeGroupsResponse> {
-        let query = params
-            .map(ListUnsubscribeGroupsParams::to_query)
-            .unwrap_or_default();
-        self.request_sync(
-            Method::GET,
-            &format!("/workspaces/{workspace_id}/unsubscribe-groups"),
-            None::<&()>,
-            &query,
-        )
-    }
-
-    /// Create an unsubscribe group in a workspace.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn create_unsubscribe_group(
-        &self,
-        workspace_id: u64,
-        name: impl Into<String>,
-    ) -> Result<UnsubscribeGroup> {
-        let body = serde_json::json!({ "name": name.into() });
-        let value: serde_json::Value = self.request_sync(
-            Method::POST,
-            &format!("/workspaces/{workspace_id}/unsubscribe-groups"),
-            Some(&body),
-            &[],
-        )?;
-        parse_unsubscribe_group(value)
-    }
-
-    /// Update an unsubscribe group.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn update_unsubscribe_group(
-        &self,
-        workspace_id: u64,
-        unsubscribe_group_id: u64,
-        name: impl Into<String>,
-    ) -> Result<UnsubscribeGroup> {
-        let body = serde_json::json!({ "name": name.into() });
-        let value: serde_json::Value = self.request_sync(
-            Method::PATCH,
-            &format!("/workspaces/{workspace_id}/unsubscribe-groups/{unsubscribe_group_id}"),
-            Some(&body),
-            &[],
-        )?;
-        parse_unsubscribe_group(value)
-    }
-
-    /// List sending domains for a workspace.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn list_domains(
-        &self,
-        workspace_id: u64,
-        params: Option<&ListDomainsParams>,
-    ) -> Result<ListDomainsResponse> {
-        let query = params.map(ListDomainsParams::to_query).unwrap_or_default();
-        let value: serde_json::Value = self.request_sync(
-            Method::GET,
-            &format!("/workspaces/{workspace_id}/domains"),
-            None::<&()>,
-            &query,
-        )?;
-        parse_list_domains(value)
-    }
-
-    /// Get a single sending domain by name.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn get_domain(&self, workspace_id: u64, domain: &str) -> Result<Domain> {
-        let value: serde_json::Value = self.request_sync(
-            Method::GET,
-            &format!("/workspaces/{workspace_id}/domains/{}", encode_path(domain)),
-            None::<&()>,
-            &[],
-        )?;
-        parse_domain(value)
-    }
-
-    /// Create a sending domain in a workspace.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn create_domain(
-        &self,
-        workspace_id: u64,
-        request: &CreateDomainRequest,
-    ) -> Result<Domain> {
-        let value: serde_json::Value = self.request_sync(
-            Method::POST,
-            &format!("/workspaces/{workspace_id}/domains"),
-            Some(request),
-            &[],
-        )?;
-        parse_domain(value)
-    }
-
-    /// Update a domain's mutable settings (currently the email track).
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn update_domain(
-        &self,
-        workspace_id: u64,
-        domain: &str,
-        request: &UpdateDomainRequest,
-    ) -> Result<Domain> {
-        let value: serde_json::Value = self.request_sync(
-            Method::PATCH,
-            &format!("/workspaces/{workspace_id}/domains/{}", encode_path(domain)),
-            Some(request),
-            &[],
-        )?;
-        parse_domain(value)
-    }
-
-    /// Trigger DNS verification for a domain.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn verify_domain(&self, workspace_id: u64, domain: &str) -> Result<Domain> {
-        let value: serde_json::Value = self.request_sync(
-            Method::POST,
-            &format!(
-                "/workspaces/{workspace_id}/domains/{}/verify",
-                encode_path(domain)
-            ),
-            None::<&()>,
-            &[],
-        )?;
-        parse_domain(value)
-    }
-
-    /// Delete a sending domain from a workspace.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn delete_domain(&self, workspace_id: u64, domain: &str) -> Result<SuccessResponse> {
-        self.request_sync(
-            Method::DELETE,
-            &format!("/workspaces/{workspace_id}/domains/{}", encode_path(domain)),
-            None::<&()>,
-            &[],
-        )
-    }
-
-    /// List domains whose spam complaint ratio reached a critical level.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn list_domain_spam_ratio_radar(
-        &self,
-        params: Option<&ListDomainSpamRatioRadarParams>,
-    ) -> Result<ListDomainSpamRatioRadarResponse> {
-        let query = params
-            .map(ListDomainSpamRatioRadarParams::to_query)
-            .unwrap_or_default();
-        self.request_sync(
-            Method::GET,
-            "/analytics/radar/domain-spam-ratio",
-            None::<&()>,
-            &query,
-        )
-    }
-
-    /// List daily Google Postmaster Tools spam-rate reports.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn list_google_postmaster_spam_reports(
-        &self,
-        params: Option<&ListGooglePostmasterSpamReportsParams>,
-    ) -> Result<ListGooglePostmasterSpamReportsResponse> {
-        let query = params
-            .map(ListGooglePostmasterSpamReportsParams::to_query)
-            .unwrap_or_default();
-        self.request_sync(
-            Method::GET,
-            "/analytics/google-postmaster/spam-reports",
-            None::<&()>,
-            &query,
-        )
-    }
-
-    /// List daily Microsoft SNDS reports for the organization's sending IPs.
-    ///
-    /// Uses the organization API host (`https://api.laneful.net`).
-    pub fn list_snds_reports(
-        &self,
-        params: Option<&ListSndsReportsParams>,
-    ) -> Result<ListSndsReportsResponse> {
-        let query = params
-            .map(ListSndsReportsParams::to_query)
-            .unwrap_or_default();
-        self.request_sync(
-            Method::GET,
-            "/analytics/microsoft-snds/reports",
-            None::<&()>,
-            &query,
-        )
-    }
-
-    // ==================== Async API (feature-gated) ====================
-
-    #[cfg(feature = "async")]
-    async fn request_async<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&impl Serialize>,
-        query: &[(String, String)],
-    ) -> Result<T> {
-        let mut request = self
-            .async_client
-            .request(method, self.v1_url(path))
-            .header("Authorization", format!("Bearer {}", self.api_key));
-
-        if !query.is_empty() {
-            request = request.query(query);
-        }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-
-        let response = request.send().await?;
-        let status = response.status();
-        let text = response.text().await?;
-        Self::parse_response(status, text)
     }
 
     /// Send multiple emails asynchronously.
@@ -573,221 +424,6 @@ impl LanefulClient {
         self.send_with_mail_settings_async(vec![email], mail_settings)
             .await
     }
-
-    /// List unsubscribe groups for a workspace asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn list_unsubscribe_groups_async(
-        &self,
-        workspace_id: u64,
-        params: Option<&ListUnsubscribeGroupsParams>,
-    ) -> Result<ListUnsubscribeGroupsResponse> {
-        let query = params
-            .map(ListUnsubscribeGroupsParams::to_query)
-            .unwrap_or_default();
-        self.request_async(
-            Method::GET,
-            &format!("/workspaces/{workspace_id}/unsubscribe-groups"),
-            None::<&()>,
-            &query,
-        )
-        .await
-    }
-
-    /// Create an unsubscribe group in a workspace asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn create_unsubscribe_group_async(
-        &self,
-        workspace_id: u64,
-        name: impl Into<String>,
-    ) -> Result<UnsubscribeGroup> {
-        let body = serde_json::json!({ "name": name.into() });
-        let value: serde_json::Value = self
-            .request_async(
-                Method::POST,
-                &format!("/workspaces/{workspace_id}/unsubscribe-groups"),
-                Some(&body),
-                &[],
-            )
-            .await?;
-        parse_unsubscribe_group(value)
-    }
-
-    /// Update an unsubscribe group asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn update_unsubscribe_group_async(
-        &self,
-        workspace_id: u64,
-        unsubscribe_group_id: u64,
-        name: impl Into<String>,
-    ) -> Result<UnsubscribeGroup> {
-        let body = serde_json::json!({ "name": name.into() });
-        let value: serde_json::Value = self
-            .request_async(
-                Method::PATCH,
-                &format!("/workspaces/{workspace_id}/unsubscribe-groups/{unsubscribe_group_id}"),
-                Some(&body),
-                &[],
-            )
-            .await?;
-        parse_unsubscribe_group(value)
-    }
-
-    /// List sending domains for a workspace asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn list_domains_async(
-        &self,
-        workspace_id: u64,
-        params: Option<&ListDomainsParams>,
-    ) -> Result<ListDomainsResponse> {
-        let query = params.map(ListDomainsParams::to_query).unwrap_or_default();
-        let value: serde_json::Value = self
-            .request_async(
-                Method::GET,
-                &format!("/workspaces/{workspace_id}/domains"),
-                None::<&()>,
-                &query,
-            )
-            .await?;
-        parse_list_domains(value)
-    }
-
-    /// Get a single sending domain by name asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn get_domain_async(&self, workspace_id: u64, domain: &str) -> Result<Domain> {
-        let value: serde_json::Value = self
-            .request_async(
-                Method::GET,
-                &format!("/workspaces/{workspace_id}/domains/{}", encode_path(domain)),
-                None::<&()>,
-                &[],
-            )
-            .await?;
-        parse_domain(value)
-    }
-
-    /// Create a sending domain in a workspace asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn create_domain_async(
-        &self,
-        workspace_id: u64,
-        request: &CreateDomainRequest,
-    ) -> Result<Domain> {
-        let value: serde_json::Value = self
-            .request_async(
-                Method::POST,
-                &format!("/workspaces/{workspace_id}/domains"),
-                Some(request),
-                &[],
-            )
-            .await?;
-        parse_domain(value)
-    }
-
-    /// Update a domain's email track asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn update_domain_async(
-        &self,
-        workspace_id: u64,
-        domain: &str,
-        request: &UpdateDomainRequest,
-    ) -> Result<Domain> {
-        let value: serde_json::Value = self
-            .request_async(
-                Method::PATCH,
-                &format!("/workspaces/{workspace_id}/domains/{}", encode_path(domain)),
-                Some(request),
-                &[],
-            )
-            .await?;
-        parse_domain(value)
-    }
-
-    /// Trigger DNS verification for a domain asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn verify_domain_async(&self, workspace_id: u64, domain: &str) -> Result<Domain> {
-        let value: serde_json::Value = self
-            .request_async(
-                Method::POST,
-                &format!(
-                    "/workspaces/{workspace_id}/domains/{}/verify",
-                    encode_path(domain)
-                ),
-                None::<&()>,
-                &[],
-            )
-            .await?;
-        parse_domain(value)
-    }
-
-    /// Delete a sending domain from a workspace asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn delete_domain_async(
-        &self,
-        workspace_id: u64,
-        domain: &str,
-    ) -> Result<SuccessResponse> {
-        self.request_async(
-            Method::DELETE,
-            &format!("/workspaces/{workspace_id}/domains/{}", encode_path(domain)),
-            None::<&()>,
-            &[],
-        )
-        .await
-    }
-
-    /// List domain spam-ratio radar entries asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn list_domain_spam_ratio_radar_async(
-        &self,
-        params: Option<&ListDomainSpamRatioRadarParams>,
-    ) -> Result<ListDomainSpamRatioRadarResponse> {
-        let query = params
-            .map(ListDomainSpamRatioRadarParams::to_query)
-            .unwrap_or_default();
-        self.request_async(
-            Method::GET,
-            "/analytics/radar/domain-spam-ratio",
-            None::<&()>,
-            &query,
-        )
-        .await
-    }
-
-    /// List Google Postmaster spam reports asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn list_google_postmaster_spam_reports_async(
-        &self,
-        params: Option<&ListGooglePostmasterSpamReportsParams>,
-    ) -> Result<ListGooglePostmasterSpamReportsResponse> {
-        let query = params
-            .map(ListGooglePostmasterSpamReportsParams::to_query)
-            .unwrap_or_default();
-        self.request_async(
-            Method::GET,
-            "/analytics/google-postmaster/spam-reports",
-            None::<&()>,
-            &query,
-        )
-        .await
-    }
-
-    /// List Microsoft SNDS reports asynchronously.
-    #[cfg(feature = "async")]
-    pub async fn list_snds_reports_async(
-        &self,
-        params: Option<&ListSndsReportsParams>,
-    ) -> Result<ListSndsReportsResponse> {
-        let query = params
-            .map(ListSndsReportsParams::to_query)
-            .unwrap_or_default();
-        self.request_async(
-            Method::GET,
-            "/analytics/microsoft-snds/reports",
-            None::<&()>,
-            &query,
-        )
-        .await
-    }
 }
 
 #[cfg(test)]
@@ -837,111 +473,6 @@ mod tests {
             Some(&["msg_123".to_string()][..])
         );
         assert_eq!(response.first_message_id(), Some("msg_123"));
-    }
-
-    #[test]
-    fn list_unsubscribe_groups_parses_response() {
-        let mut server = mockito::Server::new();
-        let mock = server
-            .mock("GET", "/v1/workspaces/42/unsubscribe-groups")
-            .with_status(200)
-            .with_body(r#"{"unsubscribe_groups":[{"unsubscribe_group_id":9,"name":"Newsletters","created_at":1}]}"#)
-            .create();
-
-        let client = LanefulClient::new(server.url(), "test-token").unwrap();
-        let result = client.list_unsubscribe_groups(42, None).unwrap();
-        mock.assert();
-        assert_eq!(result.unsubscribe_groups[0].name, "Newsletters");
-    }
-
-    #[test]
-    fn list_domains_sends_filter_query() {
-        let mut server = mockito::Server::new();
-        let mock = server
-            .mock("GET", "/v1/workspaces/42/domains")
-            .match_query(Matcher::AllOf(vec![
-                Matcher::UrlEncoded("limit".into(), "25".into()),
-                Matcher::UrlEncoded("filter[domain]".into(), "example.com".into()),
-            ]))
-            .with_status(200)
-            .with_body(r#"{"domains":[{"domain":"example.com","verified":true}],"pagination":{"next_cursor":"next"}}"#)
-            .create();
-
-        let client = LanefulClient::new(server.url(), "test-token").unwrap();
-        let result = client
-            .list_domains(
-                42,
-                Some(&ListDomainsParams {
-                    limit: Some(25),
-                    filter_domain: Some("example.com".into()),
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
-        mock.assert();
-        assert_eq!(result.domains[0].domain, "example.com");
-        assert_eq!(result.next_cursor.as_deref(), Some("next"));
-    }
-
-    #[test]
-    fn domain_mutations_hit_encoded_path() {
-        let mut server = mockito::Server::new();
-        let get = server
-            .mock("GET", "/v1/workspaces/42/domains/example.com")
-            .with_status(200)
-            .with_body(r#"{"domain":{"domain":"example.com","verified":true}}"#)
-            .create();
-        let patch = server
-            .mock("PATCH", "/v1/workspaces/42/domains/example.com")
-            .match_body(r#"{"email_track_id":""}"#)
-            .with_status(200)
-            .with_body(r#"{"domain":"example.com","verified":true}"#)
-            .create();
-        let verify = server
-            .mock("POST", "/v1/workspaces/42/domains/example.com/verify")
-            .with_status(200)
-            .with_body(r#"{"domain":"example.com","verified":true}"#)
-            .create();
-        let delete = server
-            .mock("DELETE", "/v1/workspaces/42/domains/example.com")
-            .with_status(200)
-            .with_body(r#"{"message":"deleted"}"#)
-            .create();
-
-        let client = LanefulClient::new(server.url(), "test-token").unwrap();
-        let domain = client.get_domain(42, "example.com").unwrap();
-        assert_eq!(domain.domain, "example.com");
-        client
-            .update_domain(42, "example.com", &UpdateDomainRequest::clear())
-            .unwrap();
-        client.verify_domain(42, "example.com").unwrap();
-        let deleted = client.delete_domain(42, "example.com").unwrap();
-        assert_eq!(deleted.message, "deleted");
-
-        get.assert();
-        patch.assert();
-        verify.assert();
-        delete.assert();
-    }
-
-    #[test]
-    fn analytics_repeats_workspace_ids() {
-        let mut server = mockito::Server::new();
-        let mock = server
-            .mock("GET", "/v1/analytics/radar/domain-spam-ratio")
-            .match_query(Matcher::Regex("workspace_ids=1&workspace_ids=2".into()))
-            .with_status(200)
-            .with_body(r#"{"radar":[]}"#)
-            .create();
-
-        let client = LanefulClient::new(server.url(), "test-token").unwrap();
-        client
-            .list_domain_spam_ratio_radar(Some(&ListDomainSpamRatioRadarParams {
-                workspace_ids: vec![1, 2],
-                ..Default::default()
-            }))
-            .unwrap();
-        mock.assert();
     }
 
     #[test]
@@ -996,8 +527,6 @@ mod tests {
         mock.assert();
     }
 
-    /// The client used to build a blocking reqwest client in `new`, which panics when
-    /// created or dropped inside an async runtime.
     #[cfg(feature = "async")]
     #[tokio::test]
     async fn async_client_can_be_created_used_and_dropped_inside_a_runtime() {

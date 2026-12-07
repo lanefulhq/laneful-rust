@@ -1,5 +1,5 @@
 use laneful_rs::{
-    LanefulClient, LanefulError, ListDomainSpamRatioRadarParams,
+    LanefulError, LanefulOrgClient, ListDomainSpamRatioRadarParams,
     ListGooglePostmasterSpamReportsParams, ListSndsReportsParams, Result,
 };
 
@@ -10,12 +10,11 @@ fn env_var(name: &str) -> Result<String> {
 
 fn main() -> Result<()> {
     let endpoint = std::env::var("LANEFUL_ORG_BASE_URL")
-        .or_else(|_| std::env::var("LANEFUL_ENDPOINT"))
-        .unwrap_or_else(|_| "https://api.laneful.net".into());
-    let api_key = env_var("LANEFUL_API_KEY")?;
+        .unwrap_or_else(|_| laneful_rs::DEFAULT_ORG_BASE_URL.into());
+    let api_key = env_var("LANEFUL_ORG_API_KEY")?;
 
-    let client = LanefulClient::new(endpoint, api_key)?;
-    let radar = client.list_domain_spam_ratio_radar(Some(&ListDomainSpamRatioRadarParams {
+    let org = LanefulOrgClient::with_base_url(endpoint, api_key)?;
+    let radar = org.list_domain_spam_ratio_radar(Some(&ListDomainSpamRatioRadarParams {
         start_date: Some("2026-09-01".into()),
         end_date: Some("2026-09-08".into()),
         ..Default::default()
@@ -27,17 +26,16 @@ fn main() -> Result<()> {
         );
     }
 
-    let postmaster = client.list_google_postmaster_spam_reports(Some(
-        &ListGooglePostmasterSpamReportsParams {
+    let postmaster =
+        org.list_google_postmaster_spam_reports(Some(&ListGooglePostmasterSpamReportsParams {
             domain: Some("example.com".into()),
             ..Default::default()
-        },
-    ))?;
+        }))?;
     for report in postmaster.spam_reports {
         println!("{} {}: {}%", report.date, report.domain, report.spam_ratio);
     }
 
-    let snds = client.list_snds_reports(Some(&ListSndsReportsParams::default()))?;
+    let snds = org.list_snds_reports(Some(&ListSndsReportsParams::default()))?;
     for report in snds.snds_reports {
         println!(
             "{} {}: filter={} complaint={}%",

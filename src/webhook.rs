@@ -23,6 +23,15 @@ pub const WEBHOOK_EVENT_UNSUBSCRIBE: &str = "unsubscribe";
 /// Email bounced.
 pub const WEBHOOK_EVENT_BOUNCE: &str = "bounce";
 
+/// Drop reason: the address is on a suppression list.
+pub const DROP_REASON_SUPPRESSED: &str = "suppressed";
+/// Drop reason: the X-Laneful-API header was invalid.
+pub const DROP_REASON_INVALID_X_LANEFUL_API_HEADER: &str = "invalid X-Laneful-API header";
+/// Drop reason: the email would loop back through SMTP.
+pub const DROP_REASON_SMTP_LOOP: &str = "SMTP loop";
+/// Drop reason: unknown. Other reasons may be added later, so handle unknown values.
+pub const DROP_REASON_UNKNOWN: &str = "unknown";
+
 /// Known webhook event types, including `request`.
 pub const WEBHOOK_EVENT_TYPES: &[&str] = &[
     WEBHOOK_EVENT_REQUEST,

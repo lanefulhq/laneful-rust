@@ -141,10 +141,12 @@ pub struct Email {
 /// Unset fields (`None`) are omitted. Explicit `Some(false)` is serialized.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailSettings {
-    /// When enabled, messages are not persisted or sent.
+    /// When enabled, messages are not persisted or sent. Sandbox mode skips validation of the
+    /// emails and the API key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<bool>,
-    /// When enabled, the API response includes message IDs for each email sent.
+    /// When enabled, the API response includes message IDs for each email sent. Needs exactly
+    /// one recipient per email.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub return_message_ids: Option<bool>,
     /// Key for duplicate send protection, 1 to 36 bytes. Laneful accepts a key once per
@@ -152,6 +154,10 @@ pub struct MailSettings {
     /// status "accepted" (and no message IDs) and sends nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Sends even to addresses on the workspace's bounce and unsubscribe suppression lists, for
+    /// senders that keep their own suppression list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_suppressions: Option<bool>,
 }
 
 /// Request body for sending emails.

@@ -5,14 +5,17 @@
 Set environment variables:
 
 ```bash
+# Sending host and a send_only (or full_access) API key
 export LANEFUL_ENDPOINT="https://your-laneful-endpoint.com"
 export LANEFUL_API_KEY="your-api-key"
 ```
 
-Organization API examples also use:
+The organization API examples (domains, unsubscribe groups, analytics) use `LanefulOrgClient` with an
+`api_only` (or `full_access`) API key:
 
 ```bash
 export LANEFUL_ORG_BASE_URL="https://api.laneful.net"
+export LANEFUL_ORG_API_KEY="your-org-api-key"
 export LANEFUL_WORKSPACE_ID="1"
 ```
 
