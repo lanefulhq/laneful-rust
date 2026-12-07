@@ -20,9 +20,6 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     environment: crates-io
-    permissions:
-      contents: read
-      id-token: write # crates.io trusted publishing
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
@@ -45,11 +42,12 @@ jobs:
           cargo test
           cargo test --features async
 
-      - name: Log in to crates.io
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-
       - name: Publish
-        run: cargo publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::The CARGO_REGISTRY_TOKEN secret is not set"
+            exit 1
+          fi
+          cargo publish
